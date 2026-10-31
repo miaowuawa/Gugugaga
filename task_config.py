@@ -8,7 +8,20 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+
+
+_CONFIG_LOCKS = {}
+_CONFIG_LOCKS_GUARD = threading.Lock()
+
+
+def _config_file_lock(path: str):
+    key = os.path.abspath(path)
+    with _CONFIG_LOCKS_GUARD:
+        if key not in _CONFIG_LOCKS:
+            _CONFIG_LOCKS[key] = threading.RLock()
+        return _CONFIG_LOCKS[key]
 
 
 def task_config_dir() -> str:
@@ -80,25 +93,30 @@ class TaskConfigManager:
     def save(self, name: str, params: dict, path: str = None) -> str:
         safe_name = _safe_name(name)
         path = path or os.path.join(self.directory, safe_name + ".json")
-        previous = {}
-        if os.path.exists(path):
+        with _config_file_lock(path):
+            previous = {}
+            if os.path.exists(path):
+                try:
+                    previous = self.load(path)
+                except (OSError, ValueError):
+                    pass
+            clean = {k: v for k, v in dict(params).items() if k not in self._TRANSIENT_KEYS}
+            data = {
+                "version": 1,
+                "name": safe_name,
+                "created_at": previous.get("created_at") or _now(),
+                "updated_at": _now(),
+                "params": clean,
+            }
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
-                previous = self.load(path)
-            except (OSError, ValueError):
-                pass
-        clean = {k: v for k, v in dict(params).items() if k not in self._TRANSIENT_KEYS}
-        data = {
-            "version": 1,
-            "name": safe_name,
-            "created_at": previous.get("created_at") or _now(),
-            "updated_at": _now(),
-            "params": clean,
-        }
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-        return path
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            return path
 
     def remove(self, path: str) -> bool:
         # 仅允许删除本任务配置目录下的普通 json，避免误删任意文件。
@@ -106,7 +124,8 @@ class TaskConfigManager:
         root = os.path.abspath(self.directory) + os.sep
         if not absolute.startswith(root) or not absolute.lower().endswith(".json"):
             return False
-        if os.path.exists(absolute):
-            os.remove(absolute)
-            return True
-        return False
+        with _config_file_lock(absolute):
+            if os.path.exists(absolute):
+                os.remove(absolute)
+                return True
+            return False

@@ -14,6 +14,18 @@ from .headers import gen_session_id, gen_uxid, gen_visitor_id
 DEVICE_PHONE = "phone"
 DEVICE_TABLET = "tablet"
 
+_ACCOUNT_LOCKS = {}
+_ACCOUNT_LOCKS_GUARD = threading.Lock()
+
+
+def _account_lock(path: str):
+    """同一进程内所有 Account 实例共享文件锁。"""
+    key = os.path.abspath(path)
+    with _ACCOUNT_LOCKS_GUARD:
+        if key not in _ACCOUNT_LOCKS:
+            _ACCOUNT_LOCKS[key] = threading.RLock()
+        return _ACCOUNT_LOCKS[key]
+
 _PHONE_DEVICE_PROFILES = [
     ("M2012K11AC", "13", "1080", "2400"), ("M2102J20SG", "13", "1080", "2400"),
     ("2201123G", "13", "1080", "2400"), ("22101316C", "14", "1080", "2460"),
@@ -167,9 +179,10 @@ class Account:
         self.phone = phone
         self.region = region
         self.path = os.path.join(env_dir, f"{phone}.json")
+        # 多任务/Web/TUI 共享按路径加锁；即使误建两个实例也不会争用 tmp。
+        self._lock = _account_lock(self.path)
         self.data = self._load()
         self.client = None
-        self._lock = threading.Lock()
 
     # ---------- 环境文件 ----------
 
@@ -183,11 +196,16 @@ class Account:
         return {"phone": self.phone, "region": self.region, "created_at": _now()}
 
     def save(self):
-        os.makedirs(self.env_dir, exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        with self._lock:
+            os.makedirs(self.env_dir, exist_ok=True)
+            tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
 
     def ensure_env(self):
         """首次使用时生成独立设备指纹与请求头标识。"""
@@ -240,17 +258,41 @@ class Account:
 
     # ---------- 客户端 ----------
 
-    def get_client(self) -> QiGuMiClient:
-        self.ensure_env()
-        if self.client is None:
-            self.client = QiGuMiClient(
-                device=self.data["device"],
+    def new_client(self) -> QiGuMiClient:
+        """创建一个独立的客户端，供单个抢票任务独占使用。
+
+        多任务模式下每个任务有自己的代理设置、动态密钥和请求计数器，
+        避免同一账号并发跑多个任务时互相覆盖 ``set_proxies``。
+        """
+        with self._lock:
+            self.ensure_env()
+            client = QiGuMiClient(
+                device=dict(self.data["device"]),
                 uxid=self.data.get("uxid"),
                 visitor_id=self.data.get("visitor_id"),
                 session_id=self.data.get("session_id"),
                 auth_token=self.data.get("auth_token", ""),
             )
-        return self.client
+            # 复用登录/账号检查时从 configuration/query 拉到的动态 AES
+            # key/iv，避免任务使用过期兜底密钥导致加密字段（核销手机号等）
+            # 被服务端拒绝；没有缓存时仍使用内置兜底值。
+            source = self.client
+            if source is not None:
+                client.signer.set_key_iv(source.signer.aes_key, source.signer.aes_iv)
+            return client
+
+    def get_client(self) -> QiGuMiClient:
+        with self._lock:
+            self.ensure_env()
+            if self.client is None:
+                self.client = QiGuMiClient(
+                    device=self.data["device"],
+                    uxid=self.data.get("uxid"),
+                    visitor_id=self.data.get("visitor_id"),
+                    session_id=self.data.get("session_id"),
+                    auth_token=self.data.get("auth_token", ""),
+                )
+            return self.client
 
     def refresh_config(self):
         """拉取 configuration/query 更新动态 AES key（登录前先调用）。"""
@@ -360,6 +402,7 @@ class AccountManager:
         self.env_dir = env_dir or DEFAULT_DIR
         os.makedirs(self.env_dir, exist_ok=True)
         self._cache = {}
+        self._lock = threading.RLock()
 
     def _path(self, phone: str) -> str:
         return os.path.join(self.env_dir, f"{phone}.json")
@@ -384,29 +427,34 @@ class AccountManager:
         return sorted(out, key=lambda account: (added_at(account), account.phone))
 
     def get(self, phone: str) -> Account:
-        if phone not in self._cache:
-            self._cache[phone] = Account(self.env_dir, phone)
-        return self._cache[phone]
+        with self._lock:
+            if phone not in self._cache:
+                self._cache[phone] = Account(self.env_dir, phone)
+            return self._cache[phone]
 
     def remove(self, phone: str) -> bool:
-        self._cache.pop(phone, None)
-        p = self._path(phone)
-        if os.path.exists(p):
-            os.remove(p)
-            return True
-        return False
+        with self._lock:
+            path = self._path(phone)
+            with _account_lock(path):
+                self._cache.pop(phone, None)
+                if os.path.exists(path):
+                    os.remove(path)
+                    return True
+                return False
 
     def clear_all(self) -> int:
         """删除账号目录中的全部账号环境文件，返回实际删除数量。"""
         removed = 0
-        for name in os.listdir(self.env_dir):
-            if not name.endswith(".json"):
-                continue
-            phone = name[:-5]
-            path = self._path(phone)
-            # 仅处理账号目录直属的普通 JSON 文件，避免越界删除。
-            if os.path.isfile(path):
-                os.remove(path)
-                self._cache.pop(phone, None)
-                removed += 1
+        with self._lock:
+            for name in os.listdir(self.env_dir):
+                if not name.endswith(".json"):
+                    continue
+                phone = name[:-5]
+                path = self._path(phone)
+                # 与 save 共用文件锁，避免删除和写入相互覆盖。
+                with _account_lock(path):
+                    if os.path.isfile(path):
+                        os.remove(path)
+                        self._cache.pop(phone, None)
+                        removed += 1
         return removed

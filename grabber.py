@@ -3,10 +3,12 @@
 
 下单链路: commonDetail -> orderConfirm -> createOrder -> payOrder
 延迟策略：刷新延迟默认 500ms、下单延迟默认 500ms，均加随机抖动。
-答题：最短用时可配置（默认 6 秒；先 AI 作答，不足设定时间补齐再提交），最大重试 3 次。
+答题：每次尝试独立计时，最短用时可配置（默认 6 秒；先 AI 作答，不足设定时间补齐再提交），
+      最大答题次数可配置（默认 3 次，0=无限）。
 代理：全局代理提取链接（兼容巨量、闪臣），IP 被限速（连续"频繁"且 code=400 超过 2 次）自动换 IP，
       剩余有效期不足时自动换 IP。
 """
+import itertools
 import json
 import random
 import threading
@@ -93,7 +95,12 @@ class GrabTask:
     def _run(self):
         try:
             p = self.params
-            client = self.account.get_client()
+            # 每个任务使用独立客户端：多任务并发时代理、动态密钥和请求
+            # 计数器互不干扰。
+            if hasattr(self.account, "new_client"):
+                client = self.account.new_client()
+            else:  # 兼容外部传入的简化账号对象
+                client = self.account.get_client()
 
             # 0. 代理初始化（全局配置，每个任务复用）
             self._init_proxy(client)
@@ -366,7 +373,13 @@ class GrabTask:
         return True, "需要答题"
 
     def _do_answer(self, client) -> tuple:
-        """开售后答题：拉题(重试3次) -> DeepSeek -> 补齐设定时间 -> checkAnswer。"""
+        """答题：每次尝试独立计时（拉题 -> DeepSeek -> 补齐设定时间 -> checkAnswer）。
+
+        每次重试都从拉题重新计时，补齐到设定的最短答题时间后才提交，
+        避免第一次未通过后重试秒交被服务端判定异常。
+        最大答题次数：任务参数 answer_retries 优先，其次全局配置
+        default_answer_retries，默认 3；0=无限重试。
+        """
         p = self.params
         goods_id = int(p["goods_id"])
         try:
@@ -376,6 +389,11 @@ class GrabTask:
                 raise ValueError
         except (TypeError, ValueError):
             min_answer_seconds = DEFAULT_ANSWER_SECONDS
+        try:
+            max_answer_retries = int(p.get(
+                "answer_retries", Config().get("default_answer_retries", MAX_ANSWER_RETRIES)))
+        except (TypeError, ValueError):
+            max_answer_retries = MAX_ANSWER_RETRIES
         # API Key 是全局设置；材料路径是任务配置。两者都不写入临时运行参数。
         api_key = p.get("deepseek_api_key", "") or Config().get("deepseek_api_key", "")
         materials = p.get("materials", "")
@@ -391,11 +409,14 @@ class GrabTask:
         if not materials:
             return False, "答题材料未填写"
 
-        answer_start = time.time()
-        for retry in range(1, MAX_ANSWER_RETRIES + 1):
+        # 0=无限重试；每次尝试都从拉题重新计时，单独补齐最短答题时间。
+        attempts = itertools.count(1) if max_answer_retries <= 0 else range(1, max_answer_retries + 1)
+        for retry in attempts:
             if self._stop.is_set():
                 return False, "已停止"
-            self._set(msg=f"拉取题目（第 {retry}/{MAX_ANSWER_RETRIES} 次）")
+            answer_start = time.time()
+            retry_label = f"{retry}/{'∞' if max_answer_retries <= 0 else max_answer_retries}"
+            self._set(msg=f"拉取题目（第 {retry_label} 次）")
             try:
                 resp = client.get_answer_list(goods_id)
                 r = parse_resp(resp)
@@ -422,10 +443,10 @@ class GrabTask:
                     return False, "已停止"
                 continue
 
-            # 补齐用户设置的最短答题时间
+            # 补齐用户设置的最短答题时间（本尝试从拉题起独立计时）
             elapsed = time.time() - answer_start
             if elapsed < min_answer_seconds:
-                self._set(msg=f"答题完成，补齐至 {min_answer_seconds:g} 秒")
+                self._set(msg=f"答题完成，补齐至 {min_answer_seconds:g} 秒后提交（第 {retry_label} 次）")
                 if self._sleep(min_answer_seconds - elapsed):
                     return False, "已停止"
             used_time = max(0, int(time.time() - answer_start))
@@ -454,7 +475,7 @@ class GrabTask:
             self._set(msg=f"{failure_msg}\n{diagnostic}")
             if self._sleep(0.5):
                 return False, "已停止"
-        return False, f"答题重试 {MAX_ANSWER_RETRIES} 次均未通过"
+        return False, f"答题重试 {max_answer_retries} 次均未通过"
 
     # ---------- 下单 ----------
 

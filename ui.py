@@ -18,9 +18,11 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 
 from qigumi_grabber.account import AccountManager, DEVICE_PHONE, DEVICE_TABLET, random_device
+from qigumi_grabber import app_mode
 from qigumi_grabber.client import QiGuMiClient, parse_resp
 from qigumi_grabber.config import Config
 from qigumi_grabber.task_config import TaskConfigManager
+from qigumi_grabber.tasks import TASKS
 from qigumi_grabber.goods import (GOODS_TYPE_COMMON, GOODS_TYPE_TICKET, GOODS_TYPE_VOUCHER,
                                  GOODS_TYPE_WRITE_OFF, classify_goods, extract_goods_info,
                                  extract_reservation_options)
@@ -38,8 +40,12 @@ _task_configs = TaskConfigManager()
 
 def _clear_page():
     """切换页面时清屏；兼容不完整支持 ANSI 的 Windows 终端。"""
-    console.clear()
-    if os.name == "nt":
+    try:
+        if getattr(console, "is_terminal", True):
+            console.clear()
+    except Exception:
+        pass
+    if os.name == "nt" and getattr(console, "is_terminal", True):
         os.system("cls")
 
 
@@ -47,7 +53,8 @@ def _clear_page():
 # 设置（DeepSeek API Key 等）
 # ===================================================================
 
-def menu_config():
+def menu_config(mgr: AccountManager = None):
+    mgr = mgr or AccountManager()
     while True:
         _clear_page()
         console.print(Panel.fit("[bold cyan]设置[/bold cyan]", border_style="cyan"))
@@ -70,15 +77,27 @@ def menu_config():
         console.print(f"默认刷新延迟: {_cfg.get('default_refresh_delay_ms')}ms  "
                       f"默认下单延迟: {_cfg.get('default_order_delay_ms')}ms  "
                       f"默认最大重试: {_cfg.get('default_max_retries')}  "
-                      f"答题完成时间: {answer_seconds:g}秒")
+                      f"答题完成时间: {answer_seconds:g}秒  "
+                      f"最大答题次数: {_cfg.get('default_answer_retries', 3)}")
         console.print(f"默认支付方式: {'支付宝' if _cfg.get('default_pay_type') == '2' else '微信'}")
+        console.print(f"启动界面模式: [bold]{app_mode.mode_label()}[/bold] "
+                      f"[dim](配置 ui_mode={_cfg.get('ui_mode', 'auto')})[/dim]")
+        from qigumi_grabber.webui import get_runtime
+        webui_status = get_runtime(mgr, _cfg).status()
+        webui_state = ("[green]运行中[/green]" if webui_status["running"] else
+                       ("[yellow]已启用但未运行[/yellow]" if webui_status["enabled"]
+                        else "[dim]已关闭[/dim]"))
+        console.print(f"WebUI: {webui_state}  {webui_status['url']}  "
+                      f"访问密码: {'已设置' if webui_status['password_configured'] else '未设置'}")
         console.print(f"配置文件: {_cfg.path}")
         console.print("[dim]1[/dim] 设置 DeepSeek API Key  "
                       "[dim]2[/dim] 默认延迟/重试/答题时间  [dim]3[/dim] 默认支付方式  "
                       "[dim]4[/dim] 设置代理提取链接  [dim]5[/dim] 测试代理  "
                       "[dim]6[/dim] 设置 Server酱³ SendKey  "
-                      "[dim]7[/dim] 测试 Server酱³  [dim]0[/dim] 返回")
-        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5", "6", "7"], default="0")
+                      "[dim]7[/dim] 测试 Server酱³  [dim]8[/dim] 启动界面模式  "
+                      "[dim]9[/dim] WebUI 开关与设置  [dim]0[/dim] 返回")
+        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+                            default="0")
         if choice == "0":
             return
         if choice == "1":
@@ -93,6 +112,8 @@ def menu_config():
                      IntPrompt.ask("默认下单延迟(ms)", default=int(_cfg.get("default_order_delay_ms", 500))))
             _cfg.set("default_max_retries",
                      IntPrompt.ask("默认最大重试次数(0=无限)", default=int(_cfg.get("default_max_retries", 0))))
+            _cfg.set("default_answer_retries",
+                     IntPrompt.ask("默认最大答题次数(0=无限)", default=int(_cfg.get("default_answer_retries", 3))))
             while True:
                 raw = Prompt.ask("答题完成时间(秒，默认 6)",
                                  default=f"{answer_seconds:g}")
@@ -119,7 +140,133 @@ def menu_config():
             _set_serverchan_sendkey()
         elif choice == "7":
             _test_serverchan()
+        elif choice == "8":
+            _set_ui_mode()
+        elif choice == "9":
+            _menu_webui(mgr)
         time.sleep(0.5)
+
+
+def _menu_webui(mgr: AccountManager):
+    """在 TUI 中管理 Web 服务；配置变更立即生效并写入 config.json。"""
+    from rich.markup import escape
+    from qigumi_grabber.webui import get_runtime
+    from qigumi_grabber.webui.server import validate_listen_host
+
+    runtime = get_runtime(mgr, _cfg)
+    while True:
+        _clear_page()
+        status = runtime.status()
+        console.print(Panel.fit("[bold cyan]WebUI 开关与设置[/bold cyan]", border_style="cyan"))
+        state = "运行中" if status["running"] else ("已启用但未运行" if status["enabled"] else "已关闭")
+        console.print(f"服务状态: [bold]{state}[/bold]  开机启动: {'是' if status['enabled'] else '否'}")
+        console.print(f"访问地址: [bold]{escape(status['url'])}[/bold]")
+        console.print(f"监听地址: {status['host']}  端口: {status['port']}  "
+                      f"访问密码: {'已设置（哈希保存）' if status['password_configured'] else '未设置'}")
+        if status.get("last_error"):
+            console.print(f"[red]{escape(status['last_error'])}[/red]")
+        if status["host"] not in ("127.0.0.1", "::1", "localhost"):
+            console.print("[yellow]当前允许局域网/远程访问。内置服务使用 HTTP，请仅在可信网络中使用，"
+                          "并设置强密码；公网部署请自行加 HTTPS 反向代理。[/yellow]")
+        console.print("[dim]1[/dim] 启用/关闭  [dim]2[/dim] 监听地址  [dim]3[/dim] 端口  "
+                      "[dim]4[/dim] 修改访问密码  [dim]5[/dim] 打开/显示访问地址  [dim]0[/dim] 返回")
+        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5"], default="0")
+        if choice == "0":
+            return
+        try:
+            if choice == "1":
+                if status["enabled"]:
+                    _cfg.set("webui_enabled", False)
+                    runtime.stop()
+                    console.print("[green]WebUI 已关闭，并取消下次自动启动[/green]")
+                else:
+                    if not status["password_configured"] and not _set_webui_password():
+                        console.print("[yellow]未设置访问密码，WebUI 仍未开启[/yellow]")
+                        _pause()
+                        continue
+                    _cfg.set("webui_enabled", True)
+                    runtime.start()
+                    console.print(f"[green]WebUI 已启动：{escape(runtime.status()['url'])}[/green]")
+            elif choice == "2":
+                host = Prompt.ask("监听地址（127.0.0.1=仅本机，0.0.0.0=所有 IPv4 网卡）",
+                                  default=status["host"]).strip()
+                host = validate_listen_host(host)
+                _cfg.set("webui_host", host)
+                if status["running"]:
+                    runtime.stop()
+                    runtime.start()
+                console.print("[green]监听地址已保存并生效[/green]")
+            elif choice == "3":
+                port = IntPrompt.ask("监听端口", default=int(status["port"]))
+                if not 1 <= port <= 65535:
+                    console.print("[red]端口必须在 1-65535 之间[/red]")
+                else:
+                    _cfg.set("webui_port", port)
+                    if status["running"]:
+                        runtime.stop()
+                        runtime.start()
+                    console.print("[green]端口已保存并生效[/green]")
+            elif choice == "4":
+                if _set_webui_password():
+                    if status["running"]:
+                        runtime.stop()
+                        runtime.start()
+                    console.print("[green]访问密码已修改；所有 Web 会话需要重新登录[/green]")
+            elif choice == "5":
+                if not status["running"]:
+                    console.print("[yellow]WebUI 尚未运行，请先启用[/yellow]")
+                else:
+                    console.print(f"访问地址: [bold]{escape(status['url'])}[/bold]")
+                    if app_mode.can_open_browser():
+                        opened, message = app_mode.open_url(status["url"])
+                        console.print(f"[{'green' if opened else 'yellow'}]{escape(message)}[/]")
+                    else:
+                        if status["host"] in ("0.0.0.0", "::"):
+                            console.print("[dim]上述是本机入口；其他设备请把主机部分替换为本机局域网 IP。[/dim]")
+                        else:
+                            console.print("[dim]当前无图形浏览器，请复制上述地址到浏览器访问。[/dim]")
+        except Exception as exc:
+            console.print(f"[red]WebUI 操作失败: {escape(str(exc))}[/red]")
+        _pause()
+
+
+def _set_webui_password() -> bool:
+    """设置 WebUI 密码，只把 PBKDF2 哈希写入配置。"""
+    from qigumi_grabber.webui.auth import hash_password
+    first = Prompt.ask("WebUI 访问密码（至少 8 位）", password=True)
+    if len(first) < 8:
+        console.print("[red]密码至少需要 8 个字符[/red]")
+        return False
+    second = Prompt.ask("再次输入访问密码", password=True)
+    if first != second:
+        console.print("[red]两次输入不一致[/red]")
+        return False
+    _cfg.set("webui_password_hash", hash_password(first))
+    console.print("[green]访问密码已保存（不会保存明文）[/green]")
+    return True
+
+
+def _set_ui_mode():
+    """选择启动界面模式并立即生效。"""
+    _clear_page()
+    console.print(Panel.fit("[bold cyan]启动界面模式[/bold cyan]", border_style="cyan"))
+    console.print("[dim]1[/dim] 自动检测（SSH/无 DISPLAY 时使用无图形界面）")
+    console.print("[dim]2[/dim] 图形界面（每个任务新开一个终端窗口）")
+    console.print("[dim]3[/dim] 无图形界面（当前终端后台并发多任务，SSH 推荐）")
+    current = _cfg.get("ui_mode", "auto")
+    default = {"auto": "1", "gui": "2", "headless": "3"}.get(current, "1")
+    choice = Prompt.ask("选择", choices=["1", "2", "3"], default=default)
+    selected = {"1": "auto", "2": "gui", "3": "headless"}[choice]
+    _cfg.set("ui_mode", selected)
+
+    mode, reason = app_mode.resolve_mode(None, selected)
+    if mode == app_mode.MODE_GUI and not app_mode.can_launch_terminal():
+        console.print("[yellow]当前环境没有可用的图形终端，本次仍使用无图形界面模式。[/yellow]")
+        mode = app_mode.MODE_HEADLESS
+        reason += "（无图形终端，自动降级）"
+    app_mode.set_mode(mode, reason)
+    console.print(f"[green]已保存；本次启动模式：{app_mode.mode_label()}[/green]")
+    console.print("[dim]无图形界面模式下可在主菜单 6 查看所有任务进度。[/dim]")
 
 
 def _set_serverchan_sendkey():
@@ -986,6 +1133,10 @@ def _ask_answer_config(cfg, params: dict) -> bool:
             continue
         params["materials_path"] = os.path.abspath(path)
         console.print(f"[green]已保存答题材料位置：{params['materials_path']}[/green]")
+        params["answer_retries"] = IntPrompt.ask(
+            "最大答题次数（0=无限，默认取全局设置）",
+            default=int(cfg.get("default_answer_retries", 3)))
+        console.print(f"[green]最大答题次数：{params['answer_retries']}（每次答题均补齐至设定用时后提交）[/green]")
         return True
 
 
@@ -1079,6 +1230,9 @@ def _fill_account_specific_params(acc, params: dict) -> bool:
     if gtype == GOODS_TYPE_COMMON:
         console.print("[bold cyan]此账号的收货地址[/bold cyan]")
         _fill_address(client, params)
+        if not params.get("address_id"):
+            console.print("[red]未选择有效收货地址，已取消启动[/red]")
+            return False
     else:
         label = "核销手机号"
         params["write_off_phone"] = Prompt.ask(
@@ -1089,6 +1243,11 @@ def _fill_account_specific_params(acc, params: dict) -> bool:
         params["_ticket_reg_type"] = reg_type
         console.print("[bold cyan]此账号的实名购买人[/bold cyan]")
         _fill_buyer(client, params, int(params["goods_id"]))
+        selected = [value for value in str(params.get("buyer_ids") or "").split(",") if value]
+        required = 1 if reg_type == 1 else int(params.get("num") or 1)
+        if len(selected) != required or len(set(selected)) != required:
+            console.print(f"[red]需选择 {required} 个不同的实名购买人，已取消启动[/red]")
+            return False
     else:
         params.pop("_ticket_reg_type", None)
     return True
@@ -1124,10 +1283,8 @@ def _start_task_from_config(mgr: AccountManager):
                    if target_ts else "立即开始"))
     if not Confirm.ask("确认启动抢票？（回车默认不启动）", default=False):
         console.print("[yellow]已取消[/yellow]")
-    elif _launch_grab_window(mgr, acc, params):
-        console.print("[green]任务已启动，抢票窗口已打开，可在新窗口查看进度[/green]")
     else:
-        console.print("[yellow]抢票任务尚未启动，请使用上方命令手动运行[/yellow]")
+        _start_task(mgr, acc, params, label=item["name"])
     Prompt.ask("按回车返回主菜单", default="")
 
 
@@ -1138,15 +1295,18 @@ def menu_task_configs(mgr: AccountManager):
         configs = _task_configs.list_configs()
         console.print(Panel.fit("[bold cyan]任务配置[/bold cyan]", border_style="cyan"))
         console.print(f"已保存 {len(configs)} 个配置，目录：{_task_configs.directory}")
-        console.print("[dim]1[/dim] 选择配置并启动  [dim]2[/dim] 新建任务配置  "
-                      "[dim]3[/dim] 删除任务配置  [dim]0[/dim] 返回")
-        choice = Prompt.ask("选择", choices=["0", "1", "2", "3"], default="1")
+        console.print("[dim]1[/dim] 选择配置并启动（单个账号）  [dim]2[/dim] 新建任务配置  "
+                      "[dim]3[/dim] 删除任务配置  [dim]4[/dim] 批量启动（同一配置 → 多个账号）  "
+                      "[dim]0[/dim] 返回")
+        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4"], default="1")
         if choice == "0":
             return
         if choice == "1":
             _start_task_from_config(mgr)
         elif choice == "2":
             menu_create_task_config(mgr)
+        elif choice == "4":
+            _start_task_batch(mgr)
         else:
             item = _pick_task_config()
             if item and Confirm.ask(f"确认删除配置「{item['name']}」？", default=False):
@@ -1358,15 +1518,151 @@ def _fill_buyer(client, params: dict, goods_id: int):
         return
 
 
+def _start_task(mgr: AccountManager, acc, params: dict, label: str = "",
+                confirm_duplicate: bool = True):
+    """按当前运行模式启动任务。
+
+    - WebUI 运行中：统一进入进程内任务列表，TUI 和浏览器都能管理；
+    - 无图形界面：在当前进程的后台线程运行，可以同时启动任意多个任务；
+    - 图形界面（WebUI 未运行）：尝试打开新的终端窗口，失败时回退后台任务。
+
+    返回 TaskRecord（进程内任务）、True（外部窗口）或 None（已取消/失败）。
+    """
+    duplicate = TASKS.find_active(acc.phone, params.get("goods_id"), params.get("sku_id"))
+    if duplicate and confirm_duplicate:
+        if not Confirm.ask(
+                f"账号 {acc.phone} 已有相同商品/票档的任务 #{duplicate} 正在运行，"
+                "仍要再启动一个？", default=False):
+            console.print("[yellow]已跳过重复任务[/yellow]")
+            return None
+
+    from qigumi_grabber.webui import get_runtime
+    webui_running = get_runtime(mgr, _cfg).status()["running"]
+    if webui_running or app_mode.is_headless():
+        record = TASKS.add(acc, params, label=label,
+                           allow_duplicates=(not confirm_duplicate or bool(duplicate)))
+        console.print(f"[green]任务 #{record.id} 已在后台启动[/green] "
+                      + ("[dim]主菜单 6 和 WebUI 均可查看进度[/dim]" if webui_running
+                         else "[dim]可继续创建/启动其他任务；主菜单 6 查看进度[/dim]"))
+        return record
+
+    if _launch_grab_window(mgr, acc, params):
+        console.print("[green]任务已启动，抢票窗口已打开，可在新窗口查看进度[/green]")
+        return True
+
+    console.print("[yellow]无法打开新的终端窗口，自动改为当前终端后台运行。[/yellow]")
+    record = TASKS.add(acc, params, label=label)
+    console.print(f"[green]任务 #{record.id} 已在后台启动[/green] "
+                  "[dim]主菜单 6 查看进度[/dim]")
+    return record
+
+
+def _start_task_batch(mgr: AccountManager):
+    """同一任务配置批量启动到多个账号（无图形界面模式尤其常用）。"""
+    _clear_page()
+    console.print(Panel.fit(
+        "[bold cyan]批量启动（同一配置 → 多个账号）[/bold cyan]\n"
+        "[dim]每个账号单独选择地址/实名购买人；配置完一个立即在后台启动，"
+        "不会等所有账号配置完才开始。[/dim]",
+        border_style="cyan"))
+    item = _pick_task_config()
+    if not item:
+        Prompt.ask("按回车返回", default="")
+        return
+    accounts = _pick_accounts_multi(mgr)
+    if not accounts:
+        Prompt.ask("按回车返回", default="")
+        return
+    console.print(f"配置：[bold]{item['name']}[/bold]  账号：" +
+                  "、".join(acc.phone for acc in accounts))
+    if not Confirm.ask(f"确认为这 {len(accounts)} 个账号启动？", default=True):
+        console.print("[yellow]已取消[/yellow]")
+        Prompt.ask("按回车返回", default="")
+        return
+
+    started = 0
+    skipped = []
+    for index, acc in enumerate(accounts, 1):
+        console.print(f"\n[bold cyan]（{index}/{len(accounts)}）账号 {acc.phone}[/bold cyan]")
+        params = dict(item["params"])
+        params.pop("serverchan_enabled", None)
+        params.pop("deepseek_api_key", None)
+        params.pop("materials", None)
+        try:
+            if not _fill_account_specific_params(acc, params):
+                skipped.append(acc.phone)
+                continue
+        except KeyboardInterrupt:
+            console.print("[yellow]已中断批量启动（已启动的任务会继续在后台运行）[/yellow]")
+            skipped.extend(a.phone for a in accounts[index - 1:])
+            break
+        except Exception as e:
+            console.print(f"[red]账号 {acc.phone} 配置失败: {e}[/red]")
+            skipped.append(acc.phone)
+            continue
+        result = _start_task(mgr, acc, params,
+                             label=f"{item['name']} / {acc.phone}",
+                             confirm_duplicate=False)
+        if result:
+            started += 1
+        else:
+            skipped.append(acc.phone)
+
+    console.print(f"\n[green]已启动 {started} 个任务[/green]" +
+                  (f"，跳过 {len(skipped)} 个：{'、'.join(skipped)}" if skipped else ""))
+    if started:
+        console.print("[dim]主菜单 6 查看所有任务进度/支付链接，或继续启动其他配置。[/dim]")
+    Prompt.ask("按回车返回主菜单", default="")
+
+
+def _pick_accounts_multi(mgr: AccountManager):
+    """选择多个已登录账号；直接回车表示全部已登录账号。"""
+    accounts = [acc for acc in mgr.list_accounts() if acc.data.get("auth_token")]
+    if not accounts:
+        console.print("[red]暂无可用的已登录账号，请先在账号管理中登录[/red]")
+        return []
+    table = Table(title=f"已登录账号（{len(accounts)} 个）")
+    table.add_column("#", justify="right")
+    table.add_column("手机号")
+    table.add_column("昵称")
+    for i, acc in enumerate(accounts, 1):
+        table.add_row(str(i), acc.phone, acc.data.get("nickname") or "-")
+    console.print(table)
+    raw = Prompt.ask("选择账号编号（逗号分隔，直接回车=全部已登录账号）", default="").strip()
+    if not raw:
+        return accounts
+    try:
+        idxs = [int(x) for x in raw.replace("，", ",").split(",") if x.strip()]
+    except ValueError:
+        console.print("[red]编号格式错误，用逗号分隔[/red]")
+        return []
+    if not idxs or any(i < 1 or i > len(accounts) for i in idxs):
+        console.print("[red]编号超出范围[/red]")
+        return []
+    # 去重并按输入顺序返回
+    seen = set()
+    selected = []
+    for i in idxs:
+        if i not in seen:
+            seen.add(i)
+            selected.append(accounts[i - 1])
+    return selected
+
+
 def _launch_grab_window(mgr: AccountManager, acc, params: dict):
-    """在新终端窗口启动抢票，返回是否启动成功。"""
+    """在新终端窗口启动抢票，返回是否启动成功。
+
+    仅用于图形界面模式；无图形界面环境直接返回 False，由调用方改用
+    进程内多任务，绝不依赖 x-terminal-emulator / osascript。
+    """
+    if not app_mode.can_launch_terminal():
+        console.print("[yellow]当前环境没有可用的图形终端，改用后台多任务模式。[/yellow]")
+        return False
     fd, path = tempfile.mkstemp(suffix=".json", prefix="grab_")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(params, f, ensure_ascii=False)
-    frozen = getattr(sys, "frozen", False)
-    if frozen:
+    if getattr(sys, "frozen", False):
         # PyInstaller 冻结模式：以 --grab-window 参数重新拉起自身
-        script = ""
         args = [sys.executable, "--grab-window", mgr.env_dir, acc.phone, path]
     else:
         script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -1389,8 +1685,14 @@ def _launch_grab_window(mgr: AccountManager, acc, params: dict):
                 command,
             ], check=True, capture_output=True, text=True)
         else:
-            # Debian/Ubuntu 等 Linux 桌面通常提供这个统一入口。
-            subprocess.Popen(["x-terminal-emulator", "-e", *args])
+            # 按可用性依次尝试常见终端，避免只认 x-terminal-emulator。
+            terminal = app_mode.linux_terminal_command(args)
+            if not terminal:
+                console.print("[yellow]未找到可用的终端程序（x-terminal-emulator/"
+                              "gnome-terminal/konsole/xterm 等）。[/yellow]")
+                return False
+            subprocess.Popen(terminal, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception as e:
         console.print(f"[red]启动抢票窗口失败: {e}[/red]")
         manual = shlex.join(args)
@@ -1407,18 +1709,28 @@ def _launch_grab_window(mgr: AccountManager, acc, params: dict):
 def main_menu(mgr: AccountManager):
     while True:
         _clear_page()
+        active = TASKS.active_count()
         console.print(Panel.fit(
             "[bold cyan]奇谷米单机抢票器[/bold cyan]\n"
-            "[dim]逆向自奇谷米 App 4.9.1 · 单机运行 · 每账号独立环境[/dim]",
+            "[dim]逆向自奇谷米 App 4.9.1 · 单机运行 · 每账号独立环境[/dim]\n"
+            f"[dim]启动模式：{app_mode.describe_environment()}[/dim]",
             border_style="cyan"))
         console.print("[bold]1[/bold] 账号管理（注册/登录/状态/购买人/地址）")
         console.print("[bold]2[/bold] 任务配置（选择配置和账号后启动）")
-        console.print("[bold]3[/bold] 设置（DeepSeek API Key / 默认参数 / 全局通知）")
+        console.print("[bold]3[/bold] 设置（DeepSeek API Key / 默认参数 / 全局通知 / 界面模式）")
         console.print("[bold]4[/bold] 测试通知（哔哔响/音频/TTS）")
         console.print("[bold]5[/bold] 测试拉题（按商品 ID 直接拉取）")
+        console.print(f"[bold]6[/bold] 运行中的任务（{active} 个）— 进度 / 停止 / 支付链接")
         console.print("[bold]0[/bold] 退出")
-        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5"], default="1")
+        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5", "6"], default="1")
         if choice == "0":
+            active = TASKS.active_count()
+            if active:
+                if not Confirm.ask(f"仍有 {active} 个任务在运行，退出会停止它们，确认退出？",
+                                   default=False):
+                    continue
+                console.print("[dim]正在停止任务并发送未完成的通知...[/dim]")
+                TASKS.shutdown(timeout=10)
             console.print("再见！")
             return
         if choice == "1":
@@ -1426,11 +1738,150 @@ def main_menu(mgr: AccountManager):
         elif choice == "2":
             menu_task_configs(mgr)
         elif choice == "3":
-            menu_config()
+            menu_config(mgr)
         elif choice == "4":
             menu_test_notify()
         elif choice == "5":
             menu_test_fetch_questions(mgr)
+        elif choice == "6":
+            menu_tasks()
+
+
+_TASK_STATUS_STYLES = {
+    "success": "bold green",
+    "failed": "bold red",
+    "error": "bold red",
+    "stopped": "yellow",
+    "waiting": "cyan",
+    "answering": "magenta",
+    "grabbing": "bold green",
+    "pending": "white",
+}
+
+
+def menu_tasks():
+    """运行中/已结束任务的进度面板；任务在后台线程继续运行。"""
+    while True:
+        _clear_page()
+        records = TASKS.list_records()
+        active = TASKS.active_count()
+        console.print(Panel.fit(
+            f"[bold cyan]运行中的任务[/bold cyan]\n[dim]{app_mode.describe_environment()}[/dim]",
+            border_style="cyan"))
+        if not records:
+            console.print("[yellow]暂无任务。请从「任务配置」启动。[/yellow]")
+        else:
+            from rich.markup import escape
+            table = Table(title=f"任务列表（共 {len(records)} 个，运行中 {active} 个）")
+            table.add_column("ID", justify="right")
+            table.add_column("账号")
+            table.add_column("配置 / 商品")
+            table.add_column("状态")
+            table.add_column("尝试", justify="right")
+            table.add_column("消息")
+            for record in records:
+                style = _TASK_STATUS_STYLES.get(record["status"], "white")
+                message = record["msg_line"] or "-"
+                if len(message) > 48:
+                    message = message[:47] + "…"
+                table.add_row(
+                    str(record["id"]), record["phone"], record["label"],
+                    f"[{style}]{record['status']}[/{style}]",
+                    str(record["attempts"]), escape(message))
+            console.print(table)
+            console.print("[dim]任务在后台线程运行，返回主菜单不会中断抢票。[/dim]")
+        console.print("[dim]1[/dim] 刷新  [dim]2[/dim] 查看详情/支付链接  "
+                      "[dim]3[/dim] 停止指定任务  [dim]4[/dim] 停止全部  "
+                      "[dim]5[/dim] 清除已结束  [dim]0[/dim] 返回")
+        choice = Prompt.ask("选择", choices=["0", "1", "2", "3", "4", "5"], default="1")
+        if choice == "0":
+            return
+        if choice == "2":
+            _task_detail()
+        elif choice == "3":
+            _stop_task_interactive()
+        elif choice == "4":
+            if active and Confirm.ask(f"确认停止全部 {active} 个运行中的任务？", default=False):
+                TASKS.stop_all()
+                time.sleep(0.5)
+        elif choice == "5":
+            removed = TASKS.clear_finished()
+            console.print(f"[green]已清除 {removed} 个已结束任务[/green]")
+            time.sleep(0.5)
+
+
+def _task_detail():
+    from rich.markup import escape
+    records = TASKS.list_records()
+    if not records:
+        console.print("[yellow]暂无任务[/yellow]")
+        Prompt.ask("按回车返回", default="")
+        return
+    ids = [record["id"] for record in records]
+    task_id = IntPrompt.ask("任务 ID", default=ids[-1])
+    detail = TASKS.detail(task_id)
+    if detail is None:
+        console.print("[red]任务不存在[/red]")
+        Prompt.ask("按回车返回", default="")
+        return
+    _clear_page()
+    table = Table(title=f"任务 #{task_id} 详情")
+    table.add_column("项目")
+    table.add_column("值")
+    for key, label in (("phone", "账号"), ("label", "配置"), ("goods", "商品"),
+                       ("sku", "票档"), ("num", "数量"), ("status", "状态"),
+                       ("attempts", "尝试次数"), ("started_at", "开始时间"),
+                       ("finished_at", "结束时间"), ("order_code", "订单号")):
+        value = detail.get(key)
+        if value in (None, ""):
+            value = "-"
+        table.add_row(label, escape(str(value)))
+    console.print(table)
+    if detail.get("pay_url"):
+        console.print(Panel(escape(detail["pay_url"]), title="支付链接",
+                            border_style="green"))
+    message = detail.get("msg") or ""
+    if message:
+        console.print(Panel(escape(message), title="最新消息", border_style="cyan"))
+    logs = detail.get("logs") or []
+    if logs:
+        log_table = Table(title="最近日志")
+        log_table.add_column("时间")
+        log_table.add_column("阶段")
+        log_table.add_column("代码", justify="right")
+        log_table.add_column("消息")
+        for log in logs[-10:]:
+            log_table.add_row(str(log.get("time") or ""), str(log.get("stage") or ""),
+                              str(log.get("code") if log.get("code") is not None else "-"),
+                              escape(str(log.get("msg") or "")))
+        console.print(log_table)
+    result_lines = detail.get("result_lines") or []
+    if result_lines:
+        console.print(Panel("\n".join(result_lines), title="最终结果",
+                            border_style="green" if detail.get("success") else "red"))
+    Prompt.ask("按回车返回", default="")
+
+
+def _stop_task_interactive():
+    records = [record for record in TASKS.list_records() if not record["finished"]]
+    if not records:
+        console.print("[yellow]没有运行中的任务[/yellow]")
+        Prompt.ask("按回车返回", default="")
+        return
+    table = Table(title="运行中的任务")
+    table.add_column("ID", justify="right")
+    table.add_column("账号")
+    table.add_column("配置 / 商品")
+    table.add_column("状态")
+    for record in records:
+        table.add_row(str(record["id"]), record["phone"], record["label"], record["status"])
+    console.print(table)
+    task_id = IntPrompt.ask("要停止的任务 ID", default=records[-1]["id"])
+    if TASKS.stop(task_id):
+        console.print(f"[green]任务 #{task_id} 已发送停止信号[/green]")
+    else:
+        console.print("[red]任务不存在或已结束[/red]")
+    time.sleep(0.5)
 
 
 def menu_test_notify():

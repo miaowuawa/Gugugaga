@@ -5,13 +5,18 @@
   - 3DES（DES3）ECB + PKCS7 填充，密钥为固定 24 字节串
   - RSA（PKCS1v15）加密 3DES 密钥，附带在请求头里
   - POST 到 http://mcgw.alipay.com/gateway.do，解析返回的 res_data
-  - res_data 解密后 JSON 的 form.onload.name 按单引号切片取第 8 段即为支付 URL
   - 优先支持 form.quickpay（base64(gzip) 压缩的 H5 支付页面/链接）
+  - 回退 form.onload.name，按支付宝 SDK 的规则解析
+    ``js://wappay('https://...')``；兼容旧网关的第 8 段单引号格式
+  - 只接受支付宝域名下的 HTTPS 链接；``render.alipay.com`` 上的
+    ``js://wappay`` 指令只能在支付宝 App 内执行，浏览器打开无法付款
 """
 import base64
 import gzip
+import html
 import json
 import re
+from urllib.parse import urlsplit
 
 import requests
 from Crypto.Cipher import DES3, PKCS1_v1_5
@@ -29,6 +34,56 @@ USER_AGENT = "Msp/9.1.5 (Android 12;Linux 4.4.146;zh_CN;http;540*960;21.0;WIFI;8
 APP_KEY = "2022002145675770"
 UTDID = "87314235C8AE4E773747689735D33F58"
 NEW_CLIENT_KEY = "8efcf8b134"
+
+# 这些域名上的链接是支付宝 App 的页面外壳，浏览器打开不会进入收银台。
+APP_ONLY_HOSTS = {"render.alipay.com"}
+_ACTION_RE = re.compile(r"^\s*js://[A-Za-z0-9_.]+\s*\((.*)\)\s*;?\s*$", re.S)
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+
+
+class AlipayAppOnlyError(ValueError):
+    """支付宝只返回了 App 内支付指令，浏览器无法完成支付。
+
+    ``js://wappay('https://render.alipay.com/...')`` 需要支付宝 App 的
+    JS Bridge 和本地收银台上下文，普通浏览器打开只会看到支付宝首页。
+    """
+
+
+def _action_args(action: str) -> list:
+    """按支付宝 SDK 的规则解析 ``js://action('a','b')`` 的参数列表。"""
+    match = _ACTION_RE.match(action or "")
+    if not match:
+        return []
+    return [part.strip().strip("'\"")
+            for part in re.split(r"'\s*,\s*'", match.group(1))]
+
+
+def _extract_url(text: str) -> str:
+    """从支付指令或页面文本中提取第一个 http(s) 链接。"""
+    if not text:
+        return ""
+    candidates = _action_args(text)
+    # 旧版网关把支付链接放在第 8 个单引号分段。
+    candidates.extend(part.strip() for part in text.split("'"))
+    for candidate in candidates:
+        candidate = html.unescape(candidate)
+        if candidate.startswith(("http://", "https://")):
+            return candidate
+    match = _URL_RE.search(text)
+    return html.unescape(match.group(0)) if match else ""
+
+
+def _validate_payment_url(url: str) -> str:
+    """只放行支付宝域名下的 HTTPS 支付链接，拒绝 App 专用页面。"""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.username or not parsed.hostname:
+        raise ValueError(f"支付宝返回的链接不是安全的 HTTPS 地址: {url[:120]}")
+    host = parsed.hostname.lower()
+    if host != "alipay.com" and not host.endswith(".alipay.com"):
+        raise ValueError(f"支付宝返回的链接域名不受信任: {host}")
+    if host in APP_ONLY_HOSTS:
+        raise AlipayAppOnlyError(url)
+    return url
 
 
 def _encrypt_3des(data: bytes) -> bytes:
@@ -52,15 +107,18 @@ def _extract_from_quickpay(quickpay: str) -> str:
     """form.quickpay：base64 → gzip 解压 → 提取支付 URL。"""
     data = base64.b64decode(quickpay)
     text = gzip.decompress(data).decode("utf-8", errors="replace").strip()
-    if text.startswith("http") and "<" not in text:
-        return text
-    parts = text.split("'")
-    if len(parts) > 7 and parts[7].startswith("http"):
-        return parts[7]
-    m = re.search(r"https?://[^\s\"'<>]+", text)
-    if m:
-        return m.group(0)
-    raise ValueError(f"quickpay 解压后未找到支付链接: {text[:200]}")
+    url = _extract_url(text)
+    if url:
+        return url
+    detail = ""
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            detail = str(payload.get("content") or payload.get("title") or "")
+        except ValueError:
+            pass
+    raise ValueError("支付宝支付页里没有可用链接"
+                     + (f": {detail}" if detail else f": {text[:200]}"))
 
 
 def convert_alipay_to_h5(alipay_sdk: str) -> str:
@@ -125,10 +183,10 @@ def convert_alipay_to_h5(alipay_sdk: str) -> str:
     form = parsed.get("form") or {}
     quickpay = form.get("quickpay") or ""
     if quickpay:
-        return _extract_from_quickpay(quickpay)
+        return _validate_payment_url(_extract_from_quickpay(quickpay))
 
     onload_name = (form.get("onload") or {}).get("name") or ""
-    parts = onload_name.split("'")
-    if len(parts) <= 7 or not parts[7]:
-        raise ValueError(f"onload.name 切片不足 8 段: {onload_name[:200]}")
-    return parts[7]
+    url = _extract_url(onload_name)
+    if not url:
+        raise ValueError(f"支付宝返回的支付指令中没有链接: {onload_name[:200]}")
+    return _validate_payment_url(url)

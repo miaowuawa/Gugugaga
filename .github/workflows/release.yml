@@ -32,18 +32,21 @@ jobs:
             binary_name: QigumiGrabber-linux
             artifact_path: qigumi_grabber/dist/QigumiGrabber-linux
             hidden_imports: ""
+            webui_data: 'webui/static:qigumi_grabber/webui/static'
           - platform: macos
             os: macos-latest
             artifact_name: QigumiGrabber-macos
             binary_name: QigumiGrabber-macos
             artifact_path: qigumi_grabber/dist/QigumiGrabber-macos
             hidden_imports: ""
+            webui_data: 'webui/static:qigumi_grabber/webui/static'
           - platform: windows
             os: windows-latest
             artifact_name: QigumiGrabber-windows
             binary_name: QigumiGrabber-windows
             artifact_path: qigumi_grabber/dist/QigumiGrabber-windows.exe
             hidden_imports: "--hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes"
+            webui_data: 'webui/static;qigumi_grabber/webui/static'
 
     steps:
       - name: Check out source
@@ -74,17 +77,33 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install --upgrade pyinstaller
 
+      - name: Headless mode smoke test
+        shell: bash
+        run: |
+          printf '0\n' | PYTHONPATH=.. QIGUMI_UI_MODE=headless \
+            QIGUMI_GRABBER_CONFIG="$RUNNER_TEMP/qigumi-config.json" \
+            python -m qigumi_grabber --headless
+          PYTHONPATH=.. QIGUMI_GRABBER_CONFIG="$RUNNER_TEMP/qigumi-config.json" \
+            python -m qigumi_grabber --self-test
+
       - name: Build executable
         shell: bash
         run: >-
           python -m PyInstaller --noconfirm --clean --onefile --console
           --name ${{ matrix.binary_name }} --paths ".."
+          --hidden-import qigumi_grabber.app_mode
+          --hidden-import qigumi_grabber.tasks
+          --hidden-import qigumi_grabber.report
+          --hidden-import qigumi_grabber.self_test
           --hidden-import qigumi_grabber.grab_window
           --hidden-import qigumi_grabber.alipay
           --hidden-import qigumi_grabber.serverchan
           --hidden-import qigumi_grabber.proxy
           --hidden-import qigumi_grabber.notify
           --hidden-import qigumi_grabber.task_config
+          --hidden-import qigumi_grabber.webui
+          --hidden-import qigumi_grabber.webui.server
+          --add-data "${{ matrix.webui_data }}"
           ${{ matrix.hidden_imports }} __main__.py
 
       - name: Upload platform artifact

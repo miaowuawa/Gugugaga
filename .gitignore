@@ -12,6 +12,7 @@ venv/
 *.tmp
 build/
 dist/
+.build-venv/
 
 # Local credentials, account state and configuration
 accounts/
@@ -30,12 +31,19 @@ config*.toml
 lq.txt
 lq_ids.txt
 grab_*.json
+sqc.txt
+ysq.txt
+
+# Local agent/tooling state
+.dsh-ops/
 
 # Local-only binaries and reverse-engineering tools
 Publish.apk
 jadx-1.5.6/
 
 # The repository being published here is the standalone Python client.
+# The multi-user management platform is local-only as requested.
+platform/
 grab_platform/
 grabber_node_go/
 

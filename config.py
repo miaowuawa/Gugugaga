@@ -6,6 +6,7 @@
 import json
 import os
 import sys
+import threading
 
 DEFAULT_CONFIG = {
     "deepseek_api_key": "",
@@ -17,8 +18,28 @@ DEFAULT_CONFIG = {
     "default_order_delay_ms": 500,
     "default_max_retries": 0,
     "default_answer_time_seconds": 6,
+    "default_answer_retries": 3,  # 最大答题次数（0=无限）
     "default_pay_type": "2",
+    # 启动界面模式：auto=自动检测，gui=每个任务新开终端，headless=当前终端多任务。
+    "ui_mode": "auto",
+    # WebUI 默认仅监听本机且关闭；密码只保存 PBKDF2 哈希，不保存明文。
+    "webui_enabled": False,
+    "webui_host": "127.0.0.1",
+    "webui_port": 8765,
+    "webui_password_hash": "",
 }
+
+
+_CONFIG_LOCKS = {}
+_CONFIG_LOCKS_GUARD = threading.Lock()
+
+
+def _config_lock(path: str):
+    key = os.path.abspath(path)
+    with _CONFIG_LOCKS_GUARD:
+        if key not in _CONFIG_LOCKS:
+            _CONFIG_LOCKS[key] = threading.RLock()
+        return _CONFIG_LOCKS[key]
 
 
 def config_path() -> str:
@@ -37,28 +58,41 @@ class Config:
     def __init__(self, path: str = None):
         self.path = path or config_path()
         self.data = dict(DEFAULT_CONFIG)
+        # TUI、Web 请求和后台任务可能同时读取/更新同一个文件。
+        self._lock = _config_lock(self.path)
         self._load()
 
     def _load(self):
-        if os.path.exists(self.path):
-            try:
-                with open(self.path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    self.data.update(loaded)
-            except Exception:
-                pass
+        with self._lock:
+            if os.path.exists(self.path):
+                try:
+                    with open(self.path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        self.data.update(loaded)
+                except Exception:
+                    pass
 
     def save(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        with self._lock:
+            directory = os.path.dirname(self.path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
 
     def get(self, key: str, default=None):
+        # 允许 WebUI 修改后无需重启 TUI/后台任务即可看到最新设置。
+        self._load()
         return self.data.get(key, default)
 
     def set(self, key: str, value):
-        self.data[key] = value
-        self.save()
+        self.update({key: value})
+
+    def update(self, values: dict):
+        with self._lock:
+            self._load()
+            self.data.update(values)
+            self.save()
