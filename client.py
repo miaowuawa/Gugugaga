@@ -47,29 +47,49 @@ def _is_retryable(resp):
     return False
 
 
+def _is_stale_keepalive_error(exc: Exception) -> bool:
+    """判断是否为复用 Keep-Alive 空闲连接时被对端关闭导致的瞬断。"""
+    text = str(exc)
+    return (
+        "RemoteDisconnected" in text
+        or "Remote end closed connection without response" in text
+    )
+
+
 def _do_request(method, url, headers, data=None, json_body=None, params=None,
-                timeout=DEFAULT_TIMEOUT, retry=DEFAULT_RETRY, proxies=None):
+                timeout=DEFAULT_TIMEOUT, retry=DEFAULT_RETRY, proxies=None,
+                session=None, allow_stale_retry=False):
+    requester = session if session is not None else requests
     last_resp = None
     last_err = None
-    for attempt in range(retry + 1):
+    stale_retried = False
+    attempt = 0
+    while attempt <= retry:
         try:
             if method.upper() == "GET":
-                last_resp = requests.get(url, headers=headers, params=params,
-                                         timeout=timeout, proxies=proxies)
+                last_resp = requester.get(url, headers=headers, params=params,
+                                          timeout=timeout, proxies=proxies)
             elif json_body is not None:
-                last_resp = requests.post(url, headers=headers, json=json_body,
-                                          timeout=timeout, proxies=proxies)
+                last_resp = requester.post(url, headers=headers, json=json_body,
+                                           timeout=timeout, proxies=proxies)
             else:
-                last_resp = requests.post(url, headers=headers, data=data,
-                                          timeout=timeout, proxies=proxies)
+                last_resp = requester.post(url, headers=headers, data=data,
+                                           timeout=timeout, proxies=proxies)
             if not _is_retryable(last_resp):
                 return last_resp
         except requests.RequestException as e:
             last_err = e
             last_resp = None
+            # 复用预热的 Keep-Alive 连接时，若服务端刚好关闭空闲连接，
+            # 立即零延迟重建连接重试一次（仅限幂等请求），避免平白多等一轮重试间隔。
+            if (session is not None and allow_stale_retry and not stale_retried
+                    and _is_stale_keepalive_error(e)):
+                stale_retried = True
+                continue
         if attempt < retry:
             backoff = 0.8 * (2 ** attempt) + random.uniform(0, 0.3)
             time.sleep(backoff)
+        attempt += 1
     if last_resp is not None:
         return last_resp
     raise last_err or requests.RequestException("请求失败且重试用尽")
@@ -114,21 +134,55 @@ class QiGuMiClient:
         self.hg = HeaderGenerator(uxid, visitor_id, session_id)
         self.auth_token = auth_token
         self.proxies = None  # requests 格式代理 {"http":..., "https":...}，None=直连
+        self.default_timeout = DEFAULT_TIMEOUT
+        self.default_retry = DEFAULT_RETRY
+        self.session = requests.Session()
 
     def set_proxies(self, proxies: dict):
-        self.proxies = proxies
+        if proxies != self.proxies:
+            self.proxies = proxies
+            # 切换代理时重置连接池，避免继续复用旧代理通道。
+            self._reset_session()
 
-    def _do(self, method, url, headers, data=None, json_body=None, params=None):
+    def set_retry(self, retry: int):
+        self.default_retry = max(0, int(retry))
+
+    def _reset_session(self):
+        old = getattr(self, "session", None)
+        self.session = requests.Session()
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def close(self):
+        session = getattr(self, "session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def _do(self, method, url, headers, data=None, json_body=None, params=None,
+            timeout=None, retry=None, allow_stale_retry=None):
+        effective_timeout = self.default_timeout if timeout is None else timeout
+        effective_retry = self.default_retry if retry is None else max(0, int(retry))
+        if allow_stale_retry is None:
+            allow_stale_retry = method.upper() == "GET"
         return _do_request(method, url, headers, data=data, json_body=json_body,
-                           params=params, proxies=self.proxies)
+                           params=params, timeout=effective_timeout,
+                           retry=effective_retry, proxies=self.proxies,
+                           session=self.session, allow_stale_retry=allow_stale_retry)
 
     # ---------- 配置（动态 AES key） ----------
 
-    def fetch_config(self) -> bool:
+    def fetch_config(self, timeout=None, retry=None) -> bool:
         """GET configuration/query，更新 AES key/iv（acd 明文优先，cfg RSA 解密兜底）。"""
         headers = self.hg.header(PAGE_APP, "", self.device)
         try:
-            resp = self._do("GET", BASE_URL + "/api/v3/configuration/query", headers)
+            resp = self._do("GET", BASE_URL + "/api/v3/configuration/query", headers,
+                            timeout=timeout, retry=retry)
             data = resp.json()
             b = data.get("b") or {}
             key = b.get("acd") or ""
@@ -235,7 +289,7 @@ class QiGuMiClient:
 
     def order_confirm(self, sku_id, num, store_id=0, venue_id=0, address_id=0,
                       reservation_date="", reservation_quantum_id=0,
-                      buyer_ids="", write_off_phone=""):
+                      buyer_ids="", write_off_phone="", timeout=None, retry=None):
         url = BASE_URL + "/api/v3/pay/orderConfirm"
         headers = self.hg.header(PAGE_ORDER_CREATE, self.auth_token, self.device)
         form = {
@@ -252,7 +306,8 @@ class QiGuMiClient:
         if write_off_phone:
             form["write_off_phone"] = self.signer.encrypt_sensitive(write_off_phone)
         form["sign"] = self.signer.sign(form)
-        return self._do("POST", url, headers, data=form)
+        return self._do("POST", url, headers, data=form, timeout=timeout,
+                        retry=retry, allow_stale_retry=True)
 
     def check_normal_reservation_goods(self, goods_id, num, store_id=0, write_off_phone=""):
         """核销类商品（write_off_type=1）下单前校验。
@@ -362,7 +417,8 @@ class QiGuMiClient:
                      address_id=0, store_id=0, reservation_date="",
                      reservation_quantum_id=0, write_off_phone="",
                      coupon_price=None, spend_red_bean_num=None,
-                     use_fox_coupon=False, use_free_shiping_coupon=False, order_type=1):
+                     use_fox_coupon=False, use_free_shiping_coupon=False, order_type=1,
+                     timeout=None, retry=None):
         url = BASE_URL + "/api/v3/pay/createOrder"
         headers = self.hg.header(PAGE_ORDER_CREATE, self.auth_token, self.device)
         body = {
@@ -386,14 +442,16 @@ class QiGuMiClient:
         if spend_red_bean_num is not None:
             body["spend_red_bean_num"] = spend_red_bean_num
         body["sign"] = self.signer.sign(body)
-        return self._do("POST", url, headers, json_body=body)
+        return self._do("POST", url, headers, json_body=body, timeout=timeout,
+                        retry=retry, allow_stale_retry=False)
 
-    def pay_order(self, order_code, pay_type="1"):
+    def pay_order(self, order_code, pay_type="1", timeout=None, retry=None):
         url = BASE_URL + "/api/v3/pay/payOrder"
         headers = self.hg.header(PAGE_PAYMENT, self.auth_token, self.device)
         form = {"order_code": order_code, "pay_type": pay_type}
         form["sign"] = self.signer.sign(form)
-        return self._do("POST", url, headers, data=form)
+        return self._do("POST", url, headers, data=form, timeout=timeout,
+                        retry=retry, allow_stale_retry=True)
 
     # ---------- 实名购买人 ----------
 
@@ -426,14 +484,15 @@ class QiGuMiClient:
         form["sign"] = self.signer.sign(form)
         return self._do("POST", url, headers, data=form)
 
-    def save_selected_buyer(self, goods_id, buyer_ids):
+    def save_selected_buyer(self, goods_id, buyer_ids, timeout=None, retry=None):
         url = BASE_URL + "/api/v3/buyer/saveSelectedBuyer"
         headers = self.hg.header(PAGE_BUYER, self.auth_token, self.device)
         if isinstance(buyer_ids, (list, tuple)):
             buyer_ids = ",".join(str(x) for x in buyer_ids)
         form = {"goods_id": str(goods_id), "buyer_ids": str(buyer_ids)}
         form["sign"] = self.signer.sign(form)
-        return self._do("POST", url, headers, data=form)
+        return self._do("POST", url, headers, data=form, timeout=timeout,
+                        retry=retry, allow_stale_retry=True)
 
     # ---------- 收货地址 ----------
 

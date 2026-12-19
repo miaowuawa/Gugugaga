@@ -11,11 +11,12 @@
 import itertools
 import json
 import random
+import sys
 import threading
 import time
 
 from . import deepseek
-from .client import parse_resp
+from .client import QiGuMiClient, parse_resp
 from .config import Config
 from .goods import classify_goods, extract_goods_info, extract_reservation_options
 from .proxy import ProxyManager
@@ -27,9 +28,14 @@ MAX_ANSWER_RETRIES = 3
 DEFAULT_REFRESH_DELAY_MS = 500
 DEFAULT_ORDER_DELAY_MS = 500
 JITTER_MS = 100
-WAIT_SPIN_NS = 5_000_000  # 最后 5ms 忙等，避免 sleep 调度延迟
+# 最后忙等窗口：Windows 默认 sleep 调度粒度约 15.6ms，需要更大余量避免睡过头。
+WAIT_SPIN_NS = 20_000_000 if sys.platform == "win32" else 5_000_000
 # 闪臣短效代理有效期通常很短：开售前 10 秒批量测速，避免提前提取后过期。
 PROXY_PREPARE_LEAD_SECONDS = 10
+# 开售前预热 HTTPS Keep-Alive 连接并预同步实名购买人（在代理测速之后执行）。
+PRE_ORDER_PREPARE_LEAD_SECONDS = 2.5
+PRE_ORDER_MIN_REMAINING_SECONDS = 1.0
+PRE_ORDER_PREPARE_TIMEOUT = (0.6, 0.8)
 PROXY_PROBE_TIMEOUT_SECONDS = 0.3
 PROXY_CANDIDATE_COUNT = 10
 PROXY_LATENCY_SAMPLE_COUNT = 10
@@ -55,6 +61,7 @@ class GrabTask:
         self._frequent_count = 0
         self._proxy_mgr = None
         self._proxy_used = False
+        self._buyer_synced = False
 
     def start(self):
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -93,12 +100,15 @@ class GrabTask:
     # ---------- 主流程 ----------
 
     def _run(self):
+        client = None
+        owned_client = False
         try:
             p = self.params
             # 每个任务使用独立客户端：多任务并发时代理、动态密钥和请求
             # 计数器互不干扰。
             if hasattr(self.account, "new_client"):
                 client = self.account.new_client()
+                owned_client = True
             else:  # 兼容外部传入的简化账号对象
                 client = self.account.get_client()
 
@@ -122,8 +132,10 @@ class GrabTask:
             target_ts = p.get("target_ts") or 0
             if target_ts > time.time():
                 self._set(status="waiting", msg="等待开抢时间")
-                if self._wait_until_target(target_ts,
-                                           on_pre_target=lambda: self._select_fastest_proxy(client)):
+                if self._wait_until_target(
+                        target_ts,
+                        on_pre_target=lambda: self._select_fastest_proxy(client),
+                        on_pre_order=lambda: self._prepare_before_sale(client)):
                     self._set(status="stopped", msg="已停止（等待阶段）")
                     return
 
@@ -163,10 +175,10 @@ class GrabTask:
 
                 # 每次尝试前检查代理有效期，过期自动换 IP
                 if self._proxy_mgr and self._proxy_mgr.refresh_if_expiring(threshold=5):
-                    p = self._proxy_mgr.current()
+                    proxy = self._proxy_mgr.current()
                     client.set_proxies(self._proxy_mgr.requests_proxies())
-                    self._log("proxy", 0, f"代理即将过期，已更换 {p['ip']}:{p['port']}（剩余 {p.get('remain', 0)}s）")
-                    self._set(msg=f"【代理更换】IP 即将过期，已换为新 IP {p['ip']}:{p['port']}")
+                    self._log("proxy", 0, f"代理即将过期，已更换 {proxy['ip']}:{proxy['port']}（剩余 {proxy.get('remain', 0)}s）")
+                    self._set(msg=f"【代理更换】IP 即将过期，已换为新 IP {proxy['ip']}:{proxy['port']}")
 
                 result = self._try_order(client, attempt)
                 self._set(last_result=result)
@@ -207,6 +219,9 @@ class GrabTask:
                     return
         except Exception as e:
             self._set(status="error", msg=f"任务异常: {e}")
+        finally:
+            if owned_client and client is not None and hasattr(client, "close"):
+                client.close()
 
     # ---------- 代理 ----------
 
@@ -298,27 +313,29 @@ class GrabTask:
 
     def _sleep(self, secs) -> bool:
         """可中断 sleep，返回 True 表示被停止。"""
-        end = time.time() + secs
-        while time.time() < end:
-            if self._stop.is_set():
-                return True
-            time.sleep(min(0.05, end - time.time()))
-        return False
+        if secs <= 0:
+            return self._stop.is_set()
+        return self._stop.wait(secs)
 
-    def _wait_until_target(self, target_ts: float, on_pre_target=None) -> bool:
+    def _wait_until_target(self, target_ts: float, on_pre_target=None,
+                           on_pre_order=None) -> bool:
         """等待到 Unix 时间戳；返回 True 表示被停止。
 
         先用墙上时钟将目标时间换算成单调时钟的 deadline，避免等待途中
-        因系统自动校时而跳变。最后 5ms 不再调用 sleep，以避免操作系统
-        调度造成额外延迟。
+        因系统自动校时而跳变。临近目标前进入短暂忙等，以避免操作系统
+        sleep 调度粒度造成额外延迟。
         """
         remaining = target_ts - time.time()
         if remaining <= 0:
             return False
         deadline_ns = time.monotonic_ns() + int(remaining * 1_000_000_000)
-        # 回调可能需要数秒的网络时间；目标已很近时宁可跳过，不能拖慢开抢。
+        # 回调可能需要网络时间；目标已很近时宁可跳过，不能拖慢开抢。
         prepare_at_ns = deadline_ns - int(PROXY_PREPARE_LEAD_SECONDS * 1_000_000_000)
         prepare_pending = on_pre_target is not None and remaining > PROXY_PREPARE_LEAD_SECONDS
+        pre_order_at_ns = deadline_ns - int(PRE_ORDER_PREPARE_LEAD_SECONDS * 1_000_000_000)
+        pre_order_pending = on_pre_order is not None and remaining > PRE_ORDER_PREPARE_LEAD_SECONDS
+        pre_order_min_ns = int(PRE_ORDER_MIN_REMAINING_SECONDS * 1_000_000_000)
+        last_countdown = None
         while True:
             if self._stop.is_set():
                 return True
@@ -326,22 +343,77 @@ class GrabTask:
             if prepare_pending and now_ns >= prepare_at_ns:
                 prepare_pending = False
                 on_pre_target()
+                last_countdown = None
                 # 测速期间可能已经到点，马上重新检查 deadline。
+                continue
+            if pre_order_pending and now_ns >= pre_order_at_ns:
+                pre_order_pending = False
+                if deadline_ns - now_ns >= pre_order_min_ns:
+                    on_pre_order()
+                    last_countdown = None
                 continue
             remaining_ns = deadline_ns - now_ns
             if remaining_ns <= 0:
                 return False
-            # 最后 5ms 忙等；不会再被 sleep 的系统调度粒度拖后。
+            # 最后阶段忙等；不会被 sleep 的系统调度粒度拖后。
             if remaining_ns <= WAIT_SPIN_NS:
                 continue
             remaining = remaining_ns / 1_000_000_000
-            self._set(msg=f"距开抢 {int(remaining)} 秒")
-            # 长时间等待时分段唤醒，临近目标时提前 5ms 进入忙等。
-            time.sleep(min(0.2, remaining - WAIT_SPIN_NS / 1_000_000_000))
+            countdown = int(remaining)
+            if countdown != last_countdown:
+                last_countdown = countdown
+                self._set(msg=f"距开抢 {countdown} 秒")
+            # 长时间等待时分段唤醒，临近回调或目标时精确对齐，不睡过头。
+            next_wake_ns = deadline_ns - WAIT_SPIN_NS
+            if prepare_pending and prepare_at_ns < next_wake_ns:
+                next_wake_ns = prepare_at_ns
+            if pre_order_pending and pre_order_at_ns < next_wake_ns:
+                next_wake_ns = pre_order_at_ns
+            sleep_secs = min(0.2, (next_wake_ns - now_ns) / 1_000_000_000)
+            if sleep_secs > 0 and self._stop.wait(sleep_secs):
+                return True
 
     @staticmethod
     def _jittered(base_secs: float) -> float:
+        if base_secs <= 0:
+            return 0.0
         return max(0.0, base_secs + random.uniform(-JITTER_MS, JITTER_MS) / 1000.0)
+
+    @staticmethod
+    def _order_req_kwargs(client, **extra) -> dict:
+        """为 QiGuMiClient 下单热路径禁用底层退避重试，避免单次失败卡顿数秒。"""
+        if isinstance(client, QiGuMiClient):
+            return {"retry": 0, **extra}
+        return {}
+
+    def _prepare_before_sale(self, client):
+        """开售前预热 HTTPS Keep-Alive 连接并提前同步实名购买人。
+
+        超时严格受限且失败不中断任务；若预同步未成功，开抢时 _try_order
+        仍会自动兜底同步。
+        """
+        if self._stop.is_set():
+            return
+        p = self.params
+        goods_id = int(p["goods_id"])
+        buyer_ids = p.get("buyer_ids") or ""
+        req_kw = self._order_req_kwargs(client, timeout=PRE_ORDER_PREPARE_TIMEOUT)
+        if buyer_ids and not self._buyer_synced:
+            try:
+                resp = client.save_selected_buyer(goods_id, buyer_ids, **req_kw)
+                sel = parse_resp(resp)
+            except Exception as e:
+                sel = {"ok": False, "msg": str(e)}
+            self._log("saveSelectedBuyer", sel.get("code"),
+                      sel.get("msg") or ("开抢前已预同步购买人" if sel.get("ok") else ""))
+            if sel.get("ok"):
+                self._buyer_synced = True
+            return
+        if hasattr(client, "fetch_config"):
+            try:
+                client.fetch_config(**req_kw)
+            except Exception:
+                pass
 
     # ---------- 答题 ----------
 
@@ -500,10 +572,13 @@ class GrabTask:
         buyer_ids = p.get("buyer_ids") or ""
         write_off_phone = p.get("write_off_phone") or ""
 
-        # 实名购买人是账号状态，保留同步；它不是库存扫描。
-        if buyer_ids:
+        req_kw = self._order_req_kwargs(client)
+
+        # 实名购买人是账号状态，开抢前已预同步或先前已同步成功时直接复用，
+        # 避免开抢瞬间和每次重试多出一次阻塞往返。
+        if buyer_ids and not self._buyer_synced:
             try:
-                resp = client.save_selected_buyer(goods_id, buyer_ids)
+                resp = client.save_selected_buyer(goods_id, buyer_ids, **req_kw)
                 sel = parse_resp(resp)
             except Exception as e:
                 sel = {"ok": False, "msg": str(e)}
@@ -511,6 +586,7 @@ class GrabTask:
             if not sel["ok"]:
                 result["msg"] = f"同步购买人失败: {sel['msg']}"
                 return result
+            self._buyer_synced = True
 
         # 1. orderConfirm
         try:
@@ -518,12 +594,14 @@ class GrabTask:
                 sku_id=sku_id, num=num, store_id=store_id, venue_id=venue_id,
                 address_id=address_id, reservation_date=reservation_date,
                 reservation_quantum_id=reservation_quantum_id,
-                buyer_ids=buyer_ids, write_off_phone=write_off_phone)
+                buyer_ids=buyer_ids, write_off_phone=write_off_phone, **req_kw)
             confirm = parse_resp(resp)
         except Exception as e:
             confirm = {"ok": False, "msg": str(e)}
         self._log("orderConfirm", confirm.get("code"), confirm.get("msg") or "")
         if not confirm["ok"]:
+            if buyer_ids and _is_buyer_sync_error(confirm.get("msg")):
+                self._buyer_synced = False
             result["msg"] = f"订单确认失败: code={confirm['code']} msg={confirm['msg']}"
             return result
         payment = _extract_payment_amount(confirm.get("body") or {})
@@ -538,12 +616,14 @@ class GrabTask:
                 buyer_ids=buyer_ids, venue_id=venue_id, address_id=address_id,
                 store_id=store_id, reservation_date=reservation_date,
                 reservation_quantum_id=reservation_quantum_id,
-                write_off_phone=write_off_phone)
+                write_off_phone=write_off_phone, **req_kw)
             create = parse_resp(resp)
         except Exception as e:
             create = {"ok": False, "msg": str(e)}
         self._log("createOrder", create.get("code"), create.get("msg") or "")
         if not create["ok"]:
+            if buyer_ids and _is_buyer_sync_error(create.get("msg")):
+                self._buyer_synced = False
             result["msg"] = f"创建订单失败: code={create['code']} msg={create['msg']}"
             return result
         order_code = _extract_order_code(create.get("body"))
@@ -566,7 +646,7 @@ class GrabTask:
             if pay_attempt > 0 and self._sleep(0.8 + 0.4 * pay_attempt):
                 break
             try:
-                resp = client.pay_order(order_code, pay_type)
+                resp = client.pay_order(order_code, pay_type, **req_kw)
                 pr = parse_resp(resp)
             except Exception as e:
                 pr = {"ok": False, "msg": str(e)}
@@ -630,6 +710,11 @@ def format_answer_diagnostic(questions: list, answers: list) -> str:
 
 # 兼容可能从旧名称导入此内部辅助方法的外部脚本。
 _normalize_questions = normalize_questions
+
+
+def _is_buyer_sync_error(msg) -> bool:
+    text = str(msg or "")
+    return any(keyword in text for keyword in ("购买人", "实名", "证件"))
 
 
 def _extract_order_code(body) -> str:
